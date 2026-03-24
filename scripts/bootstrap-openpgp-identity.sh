@@ -1,95 +1,194 @@
 #!/usr/bin/env bash
 set -euo pipefail
 
-NAME_REAL="${1:?missing Name-Real}"
-NAME_EMAIL="${2:?missing Name-Email}"
-SLUG="${3:?missing slug}"
-PURPOSE="${4:-Identity purpose not specified}"
+usage() {
+  cat <<'EOF'
+Usage:
+  bootstrap-openpgp-identity.sh  \
+    --identity-name NAME         \
+    --identity-kind human|agent  \
+    --real-name "Real Name"      \
+    --email "name@example.com"   \
+    --uses-yubikey yes|no        \
+    --staging-dir DIR            \
+    --bundle-pass-file FILE
 
-UID="${NAME_REAL} <${NAME_EMAIL}>"
+Notes:
+  - GNUPGHOME must already be set to an ephemeral directory.
+  - This script generates raw staging artifacts.
+EOF
+}
 
-PRIMARY_EXPIRE="5y"
-SIGN_EXPIRE="1y"
-ENC_EXPIRE="2y"
+IDENTITY_NAME=""
+IDENTITY_KIND=""
+REAL_NAME=""
+EMAIL=""
+USES_YUBIKEY=""
+STAGING_DIR=""
+BUNDLE_PASS_FILE=""
 
-STAMP="$(date +%F)"
-OUTDIR="${SLUG}-${STAMP}"
-mkdir -p "${OUTDIR}"
-chmod 700 "${OUTDIR}"
+while [[ $# -gt 0 ]]; do
+  case "$1" in
+    --identity-name) IDENTITY_NAME="$2"; shift 2 ;;
+    --identity-kind) IDENTITY_KIND="$2"; shift 2 ;;
+    --real-name) REAL_NAME="$2"; shift 2 ;;
+    --email) EMAIL="$2"; shift 2 ;;
+    --uses-yubikey) USES_YUBIKEY="$2"; shift 2 ;;
+    --staging-dir) STAGING_DIR="$2"; shift 2 ;;
+    --bundle-pass-file) BUNDLE_PASS_FILE="$2"; shift 2 ;;
+    -h|--help) usage; exit 0 ;;
+    *) echo "[!] Unknown argument: $1" >&2; usage; exit 1 ;;
+  esac
+done
 
-PRIMARY_FPR_FILE="${OUTDIR}/${SLUG}.primary.fpr"
-INVENTORY_FILE="${OUTDIR}/${SLUG}.inventory.txt"
-REVOCATION_FILE="${OUTDIR}/${SLUG}.revocation.asc"
-PUB_FILE="${OUTDIR}/${SLUG}.public.asc"
-SECRET_FULL_FILE="${OUTDIR}/${SLUG}.secret-full.asc"
-SECRET_SUBKEYS_FILE="${OUTDIR}/${SLUG}.secret-subkeys.asc"
-COLONS_FILE="${OUTDIR}/${SLUG}.secret-keys.colons.txt"
-FINGERPRINTS_FILE="${OUTDIR}/${SLUG}.fingerprints.txt"
-ARCHIVE_FILE="${OUTDIR}/${SLUG}.backup-bundle.zip"
+[[ -n "${GNUPGHOME:-}" ]] || { echo "[!] GNUPGHOME is not set"; exit 1; }
+[[ -d "$GNUPGHOME" ]] || { echo "[!] GNUPGHOME directory does not exist"; exit 1; }
 
-PRIMARY_FPR="$(
-  gpg --batch --yes --status-fd 1 \
-    --quick-generate-key "${UID}" ed25519 cert "${PRIMARY_EXPIRE}" \
-    2>/dev/null \
-  | awk '$1=="[GNUPG:]" && $2=="KEY_CREATED" { print $4; exit }'
-)"
+[[ -n "$IDENTITY_NAME" ]] || { echo "[!] --identity-name required"; exit 1; }
+[[ "$IDENTITY_KIND" == "human" || "$IDENTITY_KIND" == "agent" ]] || { echo "[!] --identity-kind must be human|agent"; exit 1; }
+[[ -n "$REAL_NAME" ]] || { echo "[!] --real-name required"; exit 1; }
+[[ -n "$EMAIL" ]] || { echo "[!] --email required"; exit 1; }
+[[ "$USES_YUBIKEY" == "yes" || "$USES_YUBIKEY" == "no" ]] || { echo "[!] --uses-yubikey must be yes|no"; exit 1; }
+[[ -n "$STAGING_DIR" ]] || { echo "[!] --staging-dir required"; exit 1; }
+[[ -f "$BUNDLE_PASS_FILE" ]] || { echo "[!] --bundle-pass-file not found"; exit 1; }
 
-if [[ -z "${PRIMARY_FPR}" ]]; then
-  echo "ERROR: Failed to capture primary fingerprint." >&2
+mkdir -p "$STAGING_DIR"
+RAW_DIR="$STAGING_DIR/raw"
+mkdir -p "$RAW_DIR"
+
+CREATED_UTC="$(date -u +%Y-%m-%dT%H:%M:%SZ)"
+
+echo "[*] Generating primary key..."
+cat > "$RAW_DIR/genkey.batch" <<EOF
+%echo Generating OpenPGP identity for $IDENTITY_NAME
+Key-Type: RSA
+Key-Length: 4096
+Key-Usage: cert
+Subkey-Type: RSA
+Subkey-Length: 4096
+Subkey-Usage: sign
+Name-Real: $REAL_NAME
+Name-Email: $EMAIL
+Expire-Date: 0
+%no-protection
+%commit
+%echo done
+EOF
+
+gpg --batch --generate-key "$RAW_DIR/genkey.batch"
+
+PRIMARY_FPR="$(gpg --with-colons --list-keys "$EMAIL" | awk -F: '/^fpr:/ {print $10; exit}')"
+[[ -n "$PRIMARY_FPR" ]] || { echo "[!] Failed to determine primary fingerprint"; exit 1; }
+
+echo "[*] Adding encryption subkey..."
+gpg --batch --pinentry-mode loopback --quick-add-key "$PRIMARY_FPR" rsa4096 encr 0
+
+echo "[*] Exporting public material..."
+gpg --armor --export "$PRIMARY_FPR" > "$RAW_DIR/openpgp-public.asc"
+gpg --fingerprint --fingerprint "$PRIMARY_FPR" > "$RAW_DIR/fingerprint.txt"
+gpg --list-keys --keyid-format LONG "$PRIMARY_FPR" > "$RAW_DIR/key-ids.txt"
+gpg --with-colons --list-secret-keys "$PRIMARY_FPR" > "$RAW_DIR/secret-keys.colons"
+
+echo "[*] Exporting secret material..."
+gpg --armor --export-secret-keys "$PRIMARY_FPR" > "$RAW_DIR/secret-full.asc"
+gpg --armor --export-secret-subkeys "$PRIMARY_FPR" > "$RAW_DIR/secret-subkeys.asc"
+
+echo "[*] Generate revocation certificate now:"
+echo "    gpg --output \"$RAW_DIR/revocation-cert.asc\" --gen-revoke \"$PRIMARY_FPR\""
+echo
+read -r -p "[?] Have you generated revocation-cert.asc? [y/N] " RESP
+if [[ "${RESP,,}" != "y" ]]; then
+  echo "[!] Aborting: revocation cert not confirmed."
   exit 1
 fi
 
-printf '%s\n' "${PRIMARY_FPR}" > "${PRIMARY_FPR_FILE}"
+[[ -f "$RAW_DIR/revocation-cert.asc" ]] || {
+  echo "[!] Missing revocation certificate: $RAW_DIR/revocation-cert.asc"
+  exit 1
+}
 
-echo "Creating revocation certificate for ${PRIMARY_FPR} ..."
-echo "Use standard policy: reason=0, comment blank."
-gpg --output "${REVOCATION_FILE}" --gen-revoke "${PRIMARY_FPR}"
+echo "[*] Encrypting runtime secret-subkeys export..."
+gpg --batch --yes --pinentry-mode loopback \
+  --passphrase-file "$BUNDLE_PASS_FILE" \
+  --symmetric --cipher-algo AES256 \
+  --output "$RAW_DIR/secret-subkeys.asc.gpg" \
+  "$RAW_DIR/secret-subkeys.asc"
 
-gpg --batch --yes --quick-add-key "${PRIMARY_FPR}" ed25519 sign "${SIGN_EXPIRE}"
-gpg --batch --yes --quick-add-key "${PRIMARY_FPR}" cv25519 encrypt "${ENC_EXPIRE}"
+SIGNING_SUBKEY_ID="$(awk -F: '/^ssb:/ && $12 ~ /s/ {print $5; exit}' "$RAW_DIR/secret-keys.colons")"
+ENCRYPTION_SUBKEY_ID="$(awk -F: '/^ssb:/ && $12 ~ /e/ {print $5; exit}' "$RAW_DIR/secret-keys.colons")"
 
-gpg --armor --export "${PRIMARY_FPR}" > "${PUB_FILE}"
-gpg --armor --export-secret-keys "${PRIMARY_FPR}" > "${SECRET_FULL_FILE}"
-gpg --armor --export-secret-subkeys "${PRIMARY_FPR}" > "${SECRET_SUBKEYS_FILE}"
+cat > "$RAW_DIR/identity.yaml" <<EOF
+identity: $IDENTITY_NAME
+kind: $IDENTITY_KIND
+created: $CREATED_UTC
+uses_yubikey: $( [[ "$USES_YUBIKEY" == "yes" ]] && echo true || echo false )
 
-gpg --with-colons --list-secret-keys "${PRIMARY_FPR}" > "${COLONS_FILE}"
+openpgp:
+  primary_fpr: "$PRIMARY_FPR"
+  signing_subkey_id: "$SIGNING_SUBKEY_ID"
+  encryption_subkey_id: "$ENCRYPTION_SUBKEY_ID"
 
-./emit-openpgp-inventory-note.sh "${PRIMARY_FPR}" "${PURPOSE}" > "${INVENTORY_FILE}"
+git:
+  user_name: "$REAL_NAME"
+  user_email: "$EMAIL"
+  signing_key: "$SIGNING_SUBKEY_ID"
 
-{
-  echo "Primary Fingerprint:"
-  cat "${PRIMARY_FPR_FILE}"
-  echo ""
-  cat "${INVENTORY_FILE}"
-} > "${FINGERPRINTS_FILE}"
-
-zip -j "${ARCHIVE_FILE}" \
-  "${SECRET_FULL_FILE}" \
-  "${REVOCATION_FILE}" \
-  "${FINGERPRINTS_FILE}" >/dev/null
-
-cat <<EOF
-
-Created identity successfully.
-
-UID:            ${UID}
-Primary FPR:    ${PRIMARY_FPR}
-Working dir:    ${OUTDIR}
-
-Files created:
-  ${PRIMARY_FPR_FILE}
-  ${INVENTORY_FILE}
-  ${PUB_FILE}
-  ${SECRET_FULL_FILE}
-  ${SECRET_SUBKEYS_FILE}
-  ${COLONS_FILE}
-  ${REVOCATION_FILE}
-  ${FINGERPRINTS_FILE}
-  ${ARCHIVE_FILE}
-
-Next:
-  1. Copy ${ARCHIVE_FILE} to encrypted USB with copy-openpgp-bundle-to-usb.sh
-  2. Review ${INVENTORY_FILE} and paste into Proton Pass
-  3. Provision YubiKeys
-  4. Purge local secret key material if desired
+roles:
+  - git-signing
+  - git-crypt-decrypt
 EOF
+
+cat > "$RAW_DIR/git-config-snippet.txt" <<EOF
+[user]
+    name = $REAL_NAME
+    email = $EMAIL
+    signingkey = $SIGNING_SUBKEY_ID
+
+[commit]
+    gpgsign = true
+
+[gpg]
+    program = gpg
+EOF
+
+cat > "$RAW_DIR/bootstrap-notes.txt" <<EOF
+Identity: $IDENTITY_NAME
+Kind: $IDENTITY_KIND
+Created: $CREATED_UTC
+Primary fingerprint: $PRIMARY_FPR
+Signing subkey ID: $SIGNING_SUBKEY_ID
+Encryption subkey ID: $ENCRYPTION_SUBKEY_ID
+Uses YubiKey: $USES_YUBIKEY
+EOF
+
+if [[ "$USES_YUBIKEY" == "yes" ]]; then
+  cat > "$RAW_DIR/yubikey-transfer-instructions.txt" <<EOF
+Run the following manually:
+
+  gpg --edit-key $PRIMARY_FPR
+
+Inside gpg:
+  key 1
+  keytocard
+  key 2
+  keytocard
+
+Then verify:
+  gpg --card-status
+
+After successful transfer, continue packaging.
+EOF
+
+  echo
+  echo "[*] YubiKey identity detected."
+  echo "[*] IMPORTANT: secret exports were captured BEFORE keytocard."
+  echo "[*] Perform manual keytocard now if desired:"
+  echo "    gpg --edit-key $PRIMARY_FPR"
+  echo
+fi
+
+echo "[*] Bootstrap complete."
+echo "    Primary fingerprint:  $PRIMARY_FPR"
+echo "    Signing subkey ID:    $SIGNING_SUBKEY_ID"
+echo "    Encryption subkey ID: $ENCRYPTION_SUBKEY_ID"
+echo "    Raw staging dir:      $RAW_DIR"
